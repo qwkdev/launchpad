@@ -1,10 +1,12 @@
 #![allow(dead_code)]
 use chrono::Local;
 use midir::{MidiInput, MidiOutput, MidiOutputConnection};
+use phf::phf_map;
 use std::error::Error;
+use std::process::Command;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, AtomicU8, Ordering},
+    atomic::{AtomicU8, Ordering},
     mpsc::{self, RecvTimeoutError, Sender},
 };
 use std::thread::{self, JoinHandle};
@@ -250,10 +252,17 @@ fn update(lout: &mut MidiOutputConnection, mode: u8, updaters: &mut [Interval]) 
     match mode {
         0 => {}
         1 => {
-            let _ = set_leds(
-                lout,
-                [vec![19, 0, 3], vec![18, 0, 45], vec![17, 0, 37]].as_slice(),
-            );
+            let mut spec: Vec<Vec<u8>> = Vec::new();
+            spec.extend(COMMANDS.entries().map(|(k, (c, _))| vec![*k, 0, *c]));
+
+            spec.extend([
+                vec![19, 0, 3],
+                vec![29, 0, 5],
+                vec![14, 0, 45],
+                vec![13, 0, 37],
+                vec![24, 0, 5],
+            ]);
+            let _ = set_leds(lout, &spec);
         }
         2 => {
             let _ = led_palette(lout);
@@ -263,23 +272,67 @@ fn update(lout: &mut MidiOutputConnection, mode: u8, updaters: &mut [Interval]) 
                 updater.start();
             }
         }
+        6 => {
+            let mut spec: Vec<Vec<u8>> = Vec::new();
+            for r in 0..8 {
+                for c in 0..8 {
+                    spec.push(vec![
+                        (8 - r) * 10 + c + 1,
+                        0,
+                        KEYBOARD_GROUP_CLR[KEYBOARD_GROUPS[r as usize][c as usize] as usize],
+                    ]);
+                }
+            }
+            let _ = set_leds(lout, &spec);
+        }
         _ => {}
     }
 }
+
+static COMMANDS: phf::Map<u8, (u8, &str)> = phf_map! {
+    15u8 => (49u8, "protonvpn-app"),
+    16u8 => ( 1u8, "mousepad"),
+    17u8 => (49u8, "/usr/bin/github-desktop"),
+    18u8 => (41u8, "code"),
+    25u8 => (41u8, "/usr/bin/steam"),
+    26u8 => (45u8, "/usr/bin/discord"),
+    27u8 => (21u8, "spotify-launcher"),
+    28u8 => ( 9u8, "/usr/lib/firefox/firefox"),
+    35u8 => ( 3u8, "kdeconnect-app"),
+    36u8 => (37u8, "Telegram"),
+    37u8 => ( 3u8, "openrgb"),
+    38u8 => (41u8, "nautilus-autorun-software"),
+    45u8 => ( 3u8, "libreoffice"),
+    46u8 => (41u8, "libreoffice --writer"),
+    47u8 => (25u8, "libreoffice --calc"),
+    48u8 => ( 9u8, "libreoffice --impress"),
+};
 
 fn handle_input(lout: &mut MidiOutputConnection, note: u8, vel: u8, updaters: &mut Vec<Interval>) {
     // println!("{}, {}", note, vel);
 
     if vel > 0 {
-        if note == 19 || note == 29 {
+        if note == 19 || note == 29 || note == 39 {
             reset(updaters);
         }
 
-        if note == 19 {
-            update(lout, 1, updaters)
-        }
-        if note == 29 {
-            update(lout, 0, updaters)
+        if MODE.load(Ordering::Relaxed) == 1 {
+            if note == 19 {
+                update(lout, 0, updaters)
+            } else if note == 29 {
+                let _ = Command::new("hyprctl")
+                    .args(["dispatch", "hl.dsp.window.close()"])
+                    .spawn();
+            } else if note / 10 >= 1 && note / 10 <= 4 && note % 10 >= 5 && note % 10 <= 8 {
+                let _ = Command::new(COMMANDS.get(&note).unwrap().1).spawn();
+            }
+        } else {
+            if note == 19 {
+                update(lout, 1, updaters)
+            }
+            if note == 29 {
+                update(lout, 0, updaters)
+            }
         }
         if note == 39 {
             update(lout, 2, updaters)
@@ -287,8 +340,9 @@ fn handle_input(lout: &mut MidiOutputConnection, note: u8, vel: u8, updaters: &m
 
         match MODE.load(Ordering::Relaxed) {
             1 => match note {
-                18 => update(lout, 3, updaters),
-                17 => update(lout, 4, updaters),
+                14 => update(lout, 3, updaters),
+                13 => update(lout, 4, updaters),
+                24 => update(lout, 6, updaters),
                 _ => {}
             },
             2 => {
@@ -317,6 +371,16 @@ fn handle_input(lout: &mut MidiOutputConnection, note: u8, vel: u8, updaters: &m
                 let _ = set_leds(lout, &spec);
             }
             4 => update(lout, 5, updaters),
+            6 => {
+                let kr: u8 = 8 - note / 10;
+                let kc: u8 = note % 10 - 1;
+
+                if !(0..=7).contains(&kr) || !(0..=7).contains(&kc) {
+                    return;
+                }
+
+                println!("{}", KEYBOARD_LAYOUT[kr as usize][kc as usize]);
+            }
             _ => {}
         }
     } else {
@@ -331,6 +395,28 @@ fn handle_input(lout: &mut MidiOutputConnection, note: u8, vel: u8, updaters: &m
 }
 
 //
+
+static KEYBOARD_LAYOUT: [[&str; 8]; 8] = [
+    ["esc", "`", "/", "\\", "home", "end", "del", "toggle"],
+    ["tab", ";", "'", "[", "]", "-", "=", "#"],
+    ["1", "2", "3", "4", "5", "6", "7", "8"],
+    ["q", "w", "e", "r", "u", "i", "o", "9"],
+    ["a", "s", "d", "t", "y", "l", "p", "0"],
+    ["shift", "z", "f", "g", "h", "j", "k", "enter"],
+    ["ctrl", "x", "c", "v", "b", "n", "m", "backspace"],
+    ["win", "alt", "space", "space", "space", "space", ",", "."],
+];
+static KEYBOARD_GROUPS: [[u8; 8]; 8] = [
+    [1, 8, 8, 8, 1, 1, 1, 9],
+    [1, 8, 8, 8, 8, 8, 8, 8],
+    [2, 2, 2, 2, 2, 2, 2, 2],
+    [4, 3, 4, 4, 5, 5, 5, 2],
+    [3, 3, 3, 4, 4, 6, 5, 2],
+    [1, 7, 6, 6, 6, 6, 6, 1],
+    [1, 7, 7, 7, 7, 7, 7, 1],
+    [1, 1, 9, 9, 9, 9, 8, 8],
+];
+static KEYBOARD_GROUP_CLR: [u8; 10] = [0, 41, 53, 5, 49, 45, 33, 45, 33, 49];
 
 static DIGITS_PX: [[[u8; 4]; 4]; 10] = [
     [[0, 1, 1, 0], [1, 0, 0, 1], [1, 0, 0, 1], [0, 1, 1, 0]],
